@@ -1,15 +1,24 @@
 from __future__ import annotations
 
-from datetime import date
+from datetime import date, datetime, timezone
 from decimal import Decimal
+from types import SimpleNamespace
 
+import pytest
+
+from nrp_accounting_pipeline import etl
 from nrp_accounting_pipeline.aggregation import (
     aggregate_daily_metrics,
     aggregate_namespace_usage,
+    gpu_model_from_node_product_label,
+    gpu_product_label_aliases,
 )
 from nrp_accounting_pipeline.etl import (
     GPU_MODEL_QUERY_TEMPLATE,
+    GPU_NODE_PRODUCT_QUERY_TEMPLATE,
+    POD_RESOURCE_METRIC_NAME,
     POD_RESOURCE_REQUESTS_QUERY_TEMPLATE,
+    _query_allocated_resources,
     attach_gpu_model_names_to_resource_payload,
     attach_pod_annotations_to_resource_payload,
 )
@@ -612,3 +621,303 @@ def test_aggregate_namespace_usage_preserves_gpu_model_splits() -> None:
         "NVIDIA A100-SXM4-40GB",
         "NVIDIA H100 80GB HBM3",
     ]
+
+
+# --- Node GPU product label fallback (Kata / vm-passthrough nodes) ----------
+
+KATA_NODE = "hcc-prp-c5036.unl.edu"
+
+
+def _gpu_resource_payload(
+    node: str = KATA_NODE,
+    resource: str = "nvidia_com_pgpu",
+) -> dict:
+    return {
+        "data": {
+            "result": [
+                {
+                    "metric": {
+                        "namespace": "kata-ns",
+                        "pod": "vm-0",
+                        "container": "main",
+                        "node": node,
+                        "resource": resource,
+                    },
+                    "value": [1700007200, "12"],
+                }
+            ]
+        }
+    }
+
+
+def _node_labels_payload(*node_products: tuple[str, str]) -> dict:
+    return {
+        "data": {
+            "result": [
+                {
+                    "metric": {"node": node, "label_nvidia_com_gpu_product": product},
+                    "value": [1700007200, "1"],
+                }
+                for node, product in node_products
+            ]
+        }
+    }
+
+
+def _dcgm_payload(*series_labels: dict) -> dict:
+    return {
+        "data": {
+            "result": [
+                {"metric": labels, "value": [1700007200, "0"]} for labels in series_labels
+            ]
+        }
+    }
+
+
+def _resolved_model(enriched: dict) -> str:
+    return enriched["data"]["result"][0]["metric"]["gpu_model_name"]
+
+
+def test_gpu_node_product_query_matches_the_other_daily_queries() -> None:
+    query = GPU_NODE_PRODUCT_QUERY_TEMPLATE.format(end_ts=1769039999)
+
+    assert query == (
+        "max_over_time((max by(node, label_nvidia_com_gpu_product) "
+        '(kube_node_labels{label_nvidia_com_gpu_product!=""})'
+        ")[1d:5m]@1769039999)"
+    )
+
+
+def test_kata_pgpu_pod_takes_model_from_node_product_label() -> None:
+    enriched = attach_gpu_model_names_to_resource_payload(
+        _gpu_resource_payload(),
+        _dcgm_payload(),
+        _node_labels_payload((KATA_NODE, "NVIDIA-RTX-A6000")),
+    )
+
+    assert _resolved_model(enriched) == "NVIDIA RTX A6000"
+
+
+def test_kata_pgpu_pod_on_unlabelled_node_keeps_raw_resource_fallback() -> None:
+    enriched = attach_gpu_model_names_to_resource_payload(
+        _gpu_resource_payload(),
+        _dcgm_payload(),
+        _node_labels_payload(("some-other-node", "NVIDIA-RTX-A6000")),
+    )
+
+    assert _resolved_model(enriched) == "pgpu"
+
+
+def test_node_product_label_is_optional() -> None:
+    enriched = attach_gpu_model_names_to_resource_payload(
+        _gpu_resource_payload(),
+        _dcgm_payload(),
+    )
+
+    assert _resolved_model(enriched) == "pgpu"
+
+
+def test_dcgm_pod_join_wins_over_node_product_label() -> None:
+    enriched = attach_gpu_model_names_to_resource_payload(
+        _gpu_resource_payload(),
+        _dcgm_payload(
+            {
+                "namespace": "kata-ns",
+                "pod": "vm-0",
+                "container": "main",
+                "Hostname": KATA_NODE,
+                "modelName": "NVIDIA RTX A6000",
+            }
+        ),
+        _node_labels_payload((KATA_NODE, "NVIDIA-GeForce-RTX-3090")),
+    )
+
+    assert _resolved_model(enriched) == "NVIDIA RTX A6000"
+
+
+def test_dcgm_host_wins_over_stale_node_product_label() -> None:
+    enriched = attach_gpu_model_names_to_resource_payload(
+        _gpu_resource_payload(),
+        _dcgm_payload({"Hostname": KATA_NODE, "modelName": "NVIDIA L40S"}),
+        _node_labels_payload((KATA_NODE, "NVIDIA-GeForce-RTX-3090")),
+    )
+
+    assert _resolved_model(enriched) == "NVIDIA L40S"
+
+
+def test_node_product_label_wins_over_typed_raw_resource() -> None:
+    enriched = attach_gpu_model_names_to_resource_payload(
+        _gpu_resource_payload(resource="nvidia_com_GA102_GEFORCE_RTX_3090"),
+        _dcgm_payload(),
+        _node_labels_payload((KATA_NODE, "NVIDIA-GeForce-RTX-3090")),
+    )
+
+    assert _resolved_model(enriched) == "NVIDIA GeForce RTX 3090"
+
+
+def test_node_product_label_is_ignored_where_dcgm_saw_several_models() -> None:
+    # A node label names one product; DCGM proves this node has two, so the
+    # label can't say which one the pod got.
+    enriched = attach_gpu_model_names_to_resource_payload(
+        _gpu_resource_payload(resource="nvidia_com_a100"),
+        _dcgm_payload(
+            {"Hostname": KATA_NODE, "modelName": "NVIDIA A100-SXM4-40GB"},
+            {"Hostname": KATA_NODE, "modelName": "NVIDIA H100 80GB HBM3"},
+        ),
+        _node_labels_payload((KATA_NODE, "NVIDIA-H100-80GB-HBM3")),
+    )
+
+    assert _resolved_model(enriched) == "a100"
+
+
+def test_node_with_two_product_labels_in_one_day_is_ambiguous() -> None:
+    enriched = attach_gpu_model_names_to_resource_payload(
+        _gpu_resource_payload(),
+        _dcgm_payload(),
+        _node_labels_payload(
+            (KATA_NODE, "NVIDIA-RTX-A6000"),
+            (KATA_NODE, "NVIDIA-GeForce-RTX-3090"),
+        ),
+    )
+
+    assert _resolved_model(enriched) == "pgpu"
+
+
+def test_non_gpu_resources_ignore_node_product_label() -> None:
+    enriched = attach_gpu_model_names_to_resource_payload(
+        _gpu_resource_payload(resource="cpu"),
+        _dcgm_payload(),
+        _node_labels_payload((KATA_NODE, "NVIDIA-RTX-A6000")),
+    )
+
+    assert _resolved_model(enriched) == "not_applicable"
+
+
+@pytest.mark.parametrize(
+    ("label", "expected"),
+    [
+        ("NVIDIA-RTX-A6000", "NVIDIA RTX A6000"),
+        ("NVIDIA-A100-80GB-PCIe", "NVIDIA A100 80GB PCIe"),
+        ("NVIDIA-A100-SXM4-40GB", "NVIDIA A100-SXM4-40GB"),
+        ("NVIDIA-A100-SXM4-80GB", "NVIDIA A100-SXM4-80GB"),
+        ("Tesla-V100-PCIE-32GB", "Tesla V100-PCIE-32GB"),
+        ("NVIDIA-TITAN-X-Pascal", "NVIDIA TITAN X (Pascal)"),
+        (
+            "NVIDIA-RTX-PRO-6000-Blackwell-Max-Q-Workstation-Edition",
+            "NVIDIA RTX PRO 6000 Blackwell Max-Q Workstation Edition",
+        ),
+        ("Tesla-T4", "Tesla T4"),
+        ("NVIDIA-A100-80GB-PCIe-MIG-1g.10gb", "NVIDIA A100 80GB PCIe MIG 1g.10gb"),
+        ("NVIDIA-GeForce-RTX-3090-SHARED", "NVIDIA GeForce RTX 3090"),
+        ("", None),
+    ],
+)
+def test_gpu_model_from_node_product_label_uses_dcgm_spelling(label, expected) -> None:
+    aliases = gpu_product_label_aliases(())
+
+    assert gpu_model_from_node_product_label(label, aliases) == expected
+
+
+# DCGM modelName values already stored in ClickHouse gpu_model_name (2024-01-01
+# to 2026-12-09).  The node label of each must resolve to the same string, or a
+# model would split into two rows.
+STORED_DCGM_MODEL_NAMES = [
+    "NVIDIA A10",
+    "NVIDIA A100 80GB PCIe",
+    "NVIDIA A100-PCIE-40GB",
+    "NVIDIA A100-SXM4-80GB",
+    "NVIDIA A40",
+    "NVIDIA GH200 480GB",
+    "NVIDIA GeForce GTX 1070",
+    "NVIDIA GeForce GTX 1080",
+    "NVIDIA GeForce GTX 1080 Ti",
+    "NVIDIA GeForce RTX 2080 Ti",
+    "NVIDIA GeForce RTX 3090",
+    "NVIDIA GeForce RTX 4090",
+    "NVIDIA H100 80GB HBM3",
+    "NVIDIA H100 NVL",
+    "NVIDIA H200 NVL",
+    "NVIDIA L4",
+    "NVIDIA L40",
+    "NVIDIA L40S",
+    "NVIDIA RTX 4000 Ada Generation",
+    "NVIDIA RTX 5000 Ada Generation",
+    "NVIDIA RTX A4000",
+    "NVIDIA RTX A5000",
+    "NVIDIA RTX A6000",
+    "NVIDIA RTX PRO 6000 Blackwell Max-Q Workstation Edition",
+    "NVIDIA TITAN RTX",
+    "NVIDIA TITAN X (Pascal)",
+    "NVIDIA TITAN Xp",
+    "Quadro M4000",
+    "Quadro RTX 6000",
+    "Quadro RTX 8000",
+    "Tesla M10",
+    "Tesla T4",
+    "Tesla V100-PCIE-16GB",
+    "Tesla V100-SXM2-16GB",
+    "Tesla V100-SXM2-32GB",
+]
+
+
+@pytest.mark.parametrize("model_name", STORED_DCGM_MODEL_NAMES)
+def test_node_product_label_resolves_to_the_stored_dcgm_spelling(model_name) -> None:
+    # GPU Feature Discovery's label: spaces become dashes, parentheses dropped.
+    label = "-".join(model_name.split()).replace("(", "").replace(")", "")
+    aliases = gpu_product_label_aliases(())
+
+    assert gpu_model_from_node_product_label(label, aliases) == model_name
+
+
+def test_node_product_label_prefers_same_day_dcgm_spelling() -> None:
+    enriched = attach_gpu_model_names_to_resource_payload(
+        _gpu_resource_payload(),
+        _dcgm_payload({"Hostname": "runc-node", "modelName": "NVIDIA Future-X1 96GB"}),
+        _node_labels_payload((KATA_NODE, "NVIDIA-Future-X1-96GB")),
+    )
+
+    assert _resolved_model(enriched) == "NVIDIA Future-X1 96GB"
+
+
+def _fake_prometheus(node_labels_payload=None, node_labels_error=None):
+    queries: list[str] = []
+
+    def fake_query_prometheus(query, **_kwargs):
+        queries.append(query)
+        if query.startswith("sum_over_time((kube_pod_container_resource_requests"):
+            return _gpu_resource_payload()
+        if "kube_node_labels" in query:
+            if node_labels_error is not None:
+                raise node_labels_error
+            return node_labels_payload
+        return {"data": {"result": []}}
+
+    return fake_query_prometheus, queries
+
+
+def test_query_allocated_resources_resolves_kata_model_from_node_labels(monkeypatch) -> None:
+    fake, queries = _fake_prometheus(
+        node_labels_payload=_node_labels_payload((KATA_NODE, "NVIDIA-RTX-A6000"))
+    )
+    monkeypatch.setattr(etl, "query_prometheus", fake)
+    midnight = datetime(2026, 12, 9, tzinfo=timezone.utc)
+
+    results = _query_allocated_resources(
+        end_ts=midnight,
+        settings=SimpleNamespace(PROMETHEUS_TIMEOUT_SECONDS=1, RETRY_LIMIT=1),
+    )
+
+    assert GPU_NODE_PRODUCT_QUERY_TEMPLATE.format(end_ts=int(midnight.timestamp()) - 1) in queries
+    assert _resolved_model(results[POD_RESOURCE_METRIC_NAME]) == "NVIDIA RTX A6000"
+
+
+def test_query_allocated_resources_tolerates_node_label_query_failure(monkeypatch) -> None:
+    fake, _ = _fake_prometheus(node_labels_error=RuntimeError("thanos timeout"))
+    monkeypatch.setattr(etl, "query_prometheus", fake)
+
+    results = _query_allocated_resources(
+        end_ts=datetime(2026, 12, 9, tzinfo=timezone.utc),
+        settings=SimpleNamespace(PROMETHEUS_TIMEOUT_SECONDS=1, RETRY_LIMIT=1),
+    )
+
+    assert _resolved_model(results[POD_RESOURCE_METRIC_NAME]) == "pgpu"

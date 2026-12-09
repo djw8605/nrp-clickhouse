@@ -3,6 +3,7 @@ from __future__ import annotations
 import hashlib
 import logging
 import math
+import re
 from collections import defaultdict
 from datetime import date
 from typing import Any, Iterable, Mapping
@@ -60,6 +61,25 @@ GPU_MODEL_UNKNOWN = "unknown"
 GPU_MODEL_MIXED = "mixed"
 GPU_MODEL_NOT_APPLICABLE = "not_applicable"
 GPU_RAW_RESOURCE = "gpu"
+# DCGM `modelName` values (the NVML device name) that the node label
+# nvidia.com/gpu.product can't be turned back into by swapping dashes for
+# spaces.  GPU Feature Discovery and the vfio NFD rules build that label from
+# the device name with spaces turned into dashes and label-unsafe characters
+# such as parentheses dropped, so a name with dashes or punctuation of its own
+# has to be listed here to keep its DCGM spelling.  Same-day DCGM names are
+# added to these in gpu_product_label_aliases.
+KNOWN_GPU_MODEL_NAMES_WITH_PUNCTUATION = (
+    "NVIDIA A100-PCIE-40GB",
+    "NVIDIA A100-SXM4-40GB",
+    "NVIDIA A100-SXM4-80GB",
+    "NVIDIA RTX PRO 6000 Blackwell Max-Q Workstation Edition",
+    "NVIDIA TITAN X (Pascal)",
+    "Tesla V100-PCIE-16GB",
+    "Tesla V100-PCIE-32GB",
+    "Tesla V100-SXM2-16GB",
+    "Tesla V100-SXM2-32GB",
+)
+_GPU_PRODUCT_LABEL_UNSAFE_CHARS = re.compile(r"[^a-z0-9._-]")
 DECIMAL64_SCALE = 6
 DECIMAL64_MAX_ABS = ((2**63) - 1) / (10**DECIMAL64_SCALE)
 
@@ -127,6 +147,42 @@ def gpu_model_from_raw_resource(resource_name: str) -> str | None:
     if not suffix or suffix in {"gpu", "gpus", "gpu_shared"} or suffix.endswith("_memory"):
         return None
     return suffix
+
+
+def _gpu_product_label_key(value: str) -> str:
+    """Reduce a GPU name or nvidia.com/gpu.product label to the label's form."""
+    dashed = "-".join(value.split()).lower()
+    return _GPU_PRODUCT_LABEL_UNSAFE_CHARS.sub("", dashed)
+
+
+def gpu_product_label_aliases(model_names: Iterable[str]) -> dict[str, str]:
+    """Map nvidia.com/gpu.product label forms to DCGM `modelName` spellings.
+
+    `model_names` (the names DCGM reported that day) win over the built-in list.
+    """
+    aliases = {
+        _gpu_product_label_key(name): name for name in KNOWN_GPU_MODEL_NAMES_WITH_PUNCTUATION
+    }
+    for name in sorted({str(name).strip() for name in model_names} - {""}):
+        aliases[_gpu_product_label_key(name)] = name
+    return aliases
+
+
+def gpu_model_from_node_product_label(label: str, aliases: Mapping[str, str]) -> str | None:
+    """Turn a node's nvidia.com/gpu.product label into the DCGM `modelName` spelling.
+
+    "NVIDIA-RTX-A6000" becomes "NVIDIA RTX A6000".  A MIG profile suffix is kept
+    ("... MIG 1g.10gb"); the time-slicing "-SHARED" suffix is dropped.
+    """
+    value = (label or "").strip().removesuffix("-SHARED")
+    if not value:
+        return None
+
+    base, mig, profile = value.partition("-MIG-")
+    model = aliases.get(_gpu_product_label_key(base)) or base.replace("-", " ")
+    if mig and profile:
+        return f"{model} MIG {profile}"
+    return model
 
 
 def gpu_model_name_for_resource(resource: str, raw_resource: str, labels: Mapping[str, Any]) -> str:

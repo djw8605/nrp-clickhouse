@@ -17,7 +17,9 @@ from .aggregation import (
     aggregate_llm_namespace_usage,
     aggregate_llm_token_usage,
     aggregate_namespace_usage,
+    gpu_model_from_node_product_label,
     gpu_model_from_raw_resource,
+    gpu_product_label_aliases,
     normalize_resource,
     should_ignore_resource,
 )
@@ -57,6 +59,16 @@ POD_ANNOTATIONS_QUERY_TEMPLATE = (
 )
 GPU_MODEL_QUERY_TEMPLATE = (
     'max_over_time(DCGM_FI_DEV_GPU_UTIL{{modelName!=""}}[1d:5m]@{end_ts})'
+)
+# Node GPU product, for GPU pods DCGM has no series for.  Kata (vm-passthrough)
+# nodes run no host DCGM or GPU Feature Discovery, but the vfio NFD rules still
+# set nvidia.com/gpu.product there.  `max by` drops the many other node labels
+# kube_node_labels carries.
+GPU_NODE_PRODUCT_LABEL = "label_nvidia_com_gpu_product"
+GPU_NODE_PRODUCT_QUERY_TEMPLATE = (
+    "max_over_time((max by(node, label_nvidia_com_gpu_product) "
+    '(kube_node_labels{{label_nvidia_com_gpu_product!=""}})'
+    ")[1d:5m]@{end_ts})"
 )
 LLM_TOKEN_USAGE_QUERY_TEMPLATE = (
     "sum(increase(gen_ai_client_token_usage_sum[1d]@{end_ts})) "
@@ -245,6 +257,48 @@ def _build_gpu_model_lookup(
     return by_pod_container, by_host
 
 
+def _build_node_gpu_model_lookup(
+    node_labels_payload: dict[str, Any],
+    dcgm_payload: dict[str, Any],
+) -> dict[str, str]:
+    """Map node -> GPU model from the node's nvidia.com/gpu.product label.
+
+    Label values are turned into DCGM `modelName` spellings, preferring the names
+    DCGM reported that day so a model doesn't split into two rows.  A node is left
+    out when it carried more than one product label during the day, or when DCGM
+    saw several models on it: one node label can't say which GPU a pod got.
+    """
+    dcgm_model_names: set[str] = set()
+    dcgm_models_by_host: dict[str, set[str]] = {}
+    for series in dcgm_payload.get("data", {}).get("result", []):
+        labels = series.get("metric", {}) or {}
+        model_name = str(labels.get("modelName") or "").strip()
+        if not model_name:
+            continue
+        dcgm_model_names.add(model_name)
+        hostname = str(labels.get("Hostname") or labels.get("hostname") or "").strip()
+        if hostname:
+            dcgm_models_by_host.setdefault(hostname, set()).add(model_name)
+
+    products_by_node: dict[str, set[str]] = {}
+    for series in node_labels_payload.get("data", {}).get("result", []):
+        labels = series.get("metric", {}) or {}
+        node = str(labels.get("node") or "").strip()
+        product = str(labels.get(GPU_NODE_PRODUCT_LABEL) or "").strip()
+        if node and product:
+            products_by_node.setdefault(node, set()).add(product)
+
+    aliases = gpu_product_label_aliases(dcgm_model_names)
+    by_node: dict[str, str] = {}
+    for node, products in products_by_node.items():
+        if len(products) != 1 or len(dcgm_models_by_host.get(node, ())) > 1:
+            continue
+        model_name = gpu_model_from_node_product_label(next(iter(products)), aliases)
+        if model_name:
+            by_node[node] = model_name
+    return by_node
+
+
 def _node_label(labels: dict[str, Any]) -> str:
     node = (
         labels.get("node")
@@ -268,8 +322,17 @@ def _node_label(labels: dict[str, Any]) -> str:
 def attach_gpu_model_names_to_resource_payload(
     resource_payload: dict[str, Any],
     dcgm_payload: dict[str, Any],
+    node_labels_payload: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
+    """Set `gpu_model_name` on every series of the resource payload.
+
+    GPU series resolve in order: DCGM series of the same (namespace, pod,
+    container), the single DCGM model on the pod's node, the node's
+    nvidia.com/gpu.product label, then the typed resource name (which gives
+    Kata's generic `nvidia.com/pgpu` the model "pgpu").
+    """
     model_by_pod_container, model_by_host = _build_gpu_model_lookup(dcgm_payload)
+    model_by_node_label = _build_node_gpu_model_lookup(node_labels_payload or {}, dcgm_payload)
     data = resource_payload.get("data", {})
     result = data.get("result", [])
     enriched_result: list[dict[str, Any]] = []
@@ -293,6 +356,7 @@ def attach_gpu_model_names_to_resource_payload(
         gpu_model_name = (
             model_by_pod_container.get((namespace, pod, container))
             or model_by_host.get(node)
+            or model_by_node_label.get(node)
             or gpu_model_from_raw_resource(raw_resource)
             or GPU_MODEL_UNKNOWN
         )
@@ -357,12 +421,28 @@ def _query_allocated_resources(
         )
         dcgm_payload = {"data": {"result": []}}
 
+    node_product_query = GPU_NODE_PRODUCT_QUERY_TEMPLATE.format(end_ts=end_timestamp)
+    try:
+        node_labels_payload = query_prometheus(
+            node_product_query,
+            settings=settings,
+            timeout_seconds=settings.PROMETHEUS_TIMEOUT_SECONDS,
+            retry_limit=settings.RETRY_LIMIT,
+        )
+    except Exception as exc:  # noqa: BLE001
+        logger.warning(
+            "etl_gpu_node_product_query_failed",
+            extra={"error": str(exc)},
+        )
+        node_labels_payload = {"data": {"result": []}}
+
     enriched_payload = attach_gpu_model_names_to_resource_payload(
         enriched_payload,
         dcgm_payload,
+        node_labels_payload,
     )
 
-    # Wall hours. Unlike the DCGM query above this failure is not tolerated:
+    # Wall hours. Unlike the GPU model queries above this failure is not tolerated:
     # without wall hours every CPU/GPU count for the date silently falls back to
     # the 24-hour approximation in xdmod_upload.
     wall_query = POD_WALL_HOURS_QUERY_TEMPLATE.format(end_ts=end_timestamp)

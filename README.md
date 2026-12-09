@@ -108,7 +108,7 @@ Columns:
 - Source metric: `kube_pod_container_resource_requests`, restricted to pods in the `Running` phase (kube-state-metrics also exports requests for Pending/Succeeded/Failed pod objects, which must not be billed)
 - Daily query method: `sum_over_time((kube_pod_container_resource_requests * on(namespace, pod) group_left() max by(namespace, pod) (kube_pod_status_phase{phase="Running"} == 1))[1d:5m]@end_ts)`
 - User attribution source: `max_over_time(kube_pod_annotations[1d:5m]@end_ts)` joined locally by namespace, pod, and UID
-- GPU model attribution source: `max_over_time(DCGM_FI_DEV_GPU_UTIL{modelName!=""}[1d:5m]@end_ts)` joined locally by namespace, pod, and container; if that direct match is absent, the ETL falls back to a single-model DCGM `Hostname == node`, then typed `raw_resource`, then `unknown`
+- GPU model attribution source: `max_over_time(DCGM_FI_DEV_GPU_UTIL{modelName!=""}[1d:5m]@end_ts)` joined locally by namespace, pod, and container; if that direct match is absent, the ETL falls back to a single-model DCGM `Hostname == node`, then the node's `nvidia.com/gpu.product` label from `max_over_time((max by(node, label_nvidia_com_gpu_product) (kube_node_labels{label_nvidia_com_gpu_product!=""}))[1d:5m]@end_ts)` (rewritten to the DCGM spelling, e.g. `NVIDIA-RTX-A6000` -> `NVIDIA RTX A6000`; this is what names Kata GPU pods, which request the generic `nvidia.com/pgpu` on nodes without host DCGM), then typed `raw_resource`, then `unknown`
 - LLM source metric: `gen_ai_client_token_usage_sum`
 - LLM daily query method: `sum(increase(gen_ai_client_token_usage_sum[1d]@end_ts)) by (team_id, token_alias, gen_ai_original_model, gen_ai_token_type)`
 - Resource normalization:

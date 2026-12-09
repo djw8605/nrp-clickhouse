@@ -48,7 +48,7 @@ def test_daily_subqueries_end_one_second_before_midnight(monkeypatch) -> None:
     )
 
     expected_anchor = f"@{int(midnight.timestamp()) - 1})"
-    assert len(queries) == 4
+    assert len(queries) == 5
     assert all(query.endswith(expected_anchor) for query in queries), queries
 
 

@@ -45,6 +45,11 @@ spec:
                 secretKeyRef:
                   name: clickhouse-readonly-credentials
                   key: password
+            # Keep empty: the usage data is public and the bridge must answer without a
+            # login. mcpo 0.0.21+ reads its --api-key from this variable, so a value
+            # arriving through envFrom would make every tool route return 401.
+            - name: MCPO_API_KEY
+              value: ""
           ports:
             - name: http
               containerPort: 8000

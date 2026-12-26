@@ -27,4 +27,4 @@ patches:
 images:
 - name: ghcr.io/djw8605/nrp-clickhouse
   newName: ghcr.io/djw8605/nrp-clickhouse
-  newTag: sha-2b5c04cf70484eb6745e550945c8e394cfb0fbf9
+  newTag: sha-0c796fdff87e8bf13476f75cced1056d7b738589
